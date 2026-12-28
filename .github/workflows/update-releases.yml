@@ -1,0 +1,106 @@
+name: Sync GitHub Releases Snapshot
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch public repositories and releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          USERNAME: roygourabonline-design
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const username = process.env.USERNAME;
+          const headers = {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': `${username}-releases-sync`,
+            ...(process.env.GH_TOKEN ? { Authorization: `Bearer ${process.env.GH_TOKEN}` } : {}),
+          };
+
+          async function getJson(url) {
+            const res = await fetch(url, { headers });
+            if (!res.ok) throw new Error(`${res.status} for ${url}`);
+            return res.json();
+          }
+
+          (async () => {
+            const repos = await getJson(`https://api.github.com/users/${encodeURIComponent(username)}/repos?per_page=100&sort=updated`);
+            const visible = repos.filter(
+              (r) => !r.fork && !r.archived && r.name.toLowerCase() !== `${username.toLowerCase()}.github.io`
+            );
+
+            const apps = [];
+            for (const repo of visible) {
+              const releases = await getJson(
+                `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo.name)}/releases?per_page=20`
+              );
+              const published = releases.filter((rel) => !rel.draft);
+              if (!published.length) continue;
+
+              apps.push({
+                repo: repo.name,
+                fullName: repo.full_name,
+                description: repo.description || '',
+                htmlUrl: repo.html_url,
+                homepage: repo.homepage || '',
+                language: repo.language || '',
+                stars: repo.stargazers_count || 0,
+                topics: Array.isArray(repo.topics) ? repo.topics : [],
+                releases: published.map((rel) => ({
+                  id: rel.id,
+                  tagName: rel.tag_name,
+                  name: rel.name || rel.tag_name,
+                  body: rel.body || '',
+                  prerelease: Boolean(rel.prerelease),
+                  publishedAt: rel.published_at || rel.created_at,
+                  htmlUrl: rel.html_url,
+                  assets: (rel.assets || []).map((a) => ({
+                    name: a.name,
+                    size: a.size,
+                    downloadCount: a.download_count || 0,
+                    downloadUrl: a.browser_download_url,
+                    contentType: a.content_type || '',
+                  })),
+                })),
+              });
+            }
+
+            fs.mkdirSync('data', { recursive: true });
+            const payload = {
+              generatedAt: new Date().toISOString(),
+              username,
+              apps,
+            };
+            fs.writeFileSync(path.join('data', 'releases.json'), JSON.stringify(payload, null, 2) + '\n');
+            console.log(`Synced ${apps.length} app(s).`);
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+
+      - name: Commit updated snapshot
+        run: |
+          if git diff --quiet data/releases.json; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/releases.json
+          git commit -m "chore: update releases snapshot"
+          git push
